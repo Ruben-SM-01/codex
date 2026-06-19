@@ -1,4 +1,5 @@
 use super::*;
+use std::sync::atomic::Ordering;
 
 const LOG_RETENTION_DAYS: i64 = 10;
 
@@ -17,6 +18,7 @@ impl StateRuntime {
         let mut builder = QueryBuilder::<Sqlite>::new(
             "INSERT INTO logs (ts, ts_nanos, level, target, feedback_log_body, thread_id, process_uuid, module_path, file, line, estimated_bytes) ",
         );
+        let mut batch_estimated_bytes = 0_i64;
         builder.push_values(entries, |mut row, entry| {
             let feedback_log_body = entry.feedback_log_body.as_ref().or(entry.message.as_ref());
             // Keep about 10 MiB of reader-visible log content per partition.
@@ -28,6 +30,7 @@ impl StateRuntime {
                 + entry.target.len() as i64
                 + entry.module_path.as_ref().map_or(0, String::len) as i64
                 + entry.file.as_ref().map_or(0, String::len) as i64;
+            batch_estimated_bytes = batch_estimated_bytes.saturating_add(estimated_bytes);
             row.push_bind(entry.ts)
                 .push_bind(entry.ts_nanos)
                 .push_bind(&entry.level)
@@ -40,10 +43,53 @@ impl StateRuntime {
                 .push_bind(entry.line)
                 .push_bind(estimated_bytes);
         });
-        builder.build().execute(&mut *tx).await?;
+        let insert_result = builder.build().execute(&mut *tx).await?;
         self.prune_logs_after_insert(entries, &mut tx).await?;
+        let last_insert_rowid = insert_result.last_insert_rowid();
+        if self.should_run_global_log_prune(last_insert_rowid, batch_estimated_bytes) {
+            let prune_result =
+                prune_global_logs(&mut tx, LOG_GLOBAL_SIZE_LIMIT_BYTES, LOG_GLOBAL_ROW_LIMIT).await;
+            if let Err(err) = prune_result {
+                self.logs_next_global_prune_after_id
+                    .store(last_insert_rowid, Ordering::Relaxed);
+                return Err(err);
+            }
+        }
         tx.commit().await?;
         Ok(())
+    }
+
+    fn should_run_global_log_prune(
+        &self,
+        last_insert_rowid: i64,
+        batch_estimated_bytes: i64,
+    ) -> bool {
+        if batch_estimated_bytes >= LOG_GLOBAL_PRUNE_BATCH_SIZE_LIMIT_BYTES {
+            self.logs_next_global_prune_after_id.store(
+                last_insert_rowid.saturating_add(LOG_GLOBAL_PRUNE_INTERVAL_ROWS),
+                Ordering::Relaxed,
+            );
+            return true;
+        }
+
+        let mut current = self
+            .logs_next_global_prune_after_id
+            .load(Ordering::Relaxed);
+        loop {
+            if last_insert_rowid < current {
+                return false;
+            }
+            let next = last_insert_rowid.saturating_add(LOG_GLOBAL_PRUNE_INTERVAL_ROWS);
+            match self.logs_next_global_prune_after_id.compare_exchange(
+                current,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return true,
+                Err(updated) => current = updated,
+            }
+        }
     }
 
     /// Enforce per-partition retained-log-content caps after a successful batch insert.
@@ -300,6 +346,20 @@ WHERE id IN (
             return Ok(());
         };
         self.delete_logs_before(cutoff.timestamp()).await?;
+        let mut tx = self.logs_pool.begin().await?;
+        prune_global_logs(&mut tx, LOG_GLOBAL_SIZE_LIMIT_BYTES, LOG_GLOBAL_ROW_LIMIT).await?;
+        tx.commit().await?;
+        let max_log_id = sqlx::query_scalar::<_, Option<i64>>("SELECT MAX(id) FROM logs")
+            .fetch_one(self.logs_pool.as_ref())
+            .await?
+            .unwrap_or(0);
+        self.logs_next_global_prune_after_id.store(
+            max_log_id.saturating_add(LOG_GLOBAL_PRUNE_INTERVAL_ROWS),
+            Ordering::Relaxed,
+        );
+        sqlx::query("PRAGMA incremental_vacuum(256)")
+            .execute(self.logs_pool.as_ref())
+            .await?;
         // Startup cleanup should not wait behind or block foreground work.
         // PASSIVE checkpoints copy whatever is immediately available and skip
         // frames that would require waiting on active readers or writers.
@@ -446,6 +506,49 @@ WHERE cumulative_estimated_bytes <=
     }
 }
 
+async fn prune_global_logs(
+    tx: &mut SqliteConnection,
+    size_limit_bytes: i64,
+    row_limit: i64,
+) -> anyhow::Result<()> {
+    let usage = sqlx::query(
+        "SELECT COALESCE(SUM(estimated_bytes), 0) AS total_bytes, COUNT(*) AS row_count FROM logs",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    let total_bytes: i64 = usage.try_get("total_bytes")?;
+    let row_count: i64 = usage.try_get("row_count")?;
+    if total_bytes <= size_limit_bytes && row_count <= row_limit {
+        return Ok(());
+    }
+
+    sqlx::query(
+        r#"
+DELETE FROM logs
+WHERE id IN (
+    SELECT id
+    FROM (
+        SELECT
+            id,
+            SUM(estimated_bytes) OVER (
+                ORDER BY ts DESC, ts_nanos DESC, id DESC
+            ) AS cumulative_bytes,
+            ROW_NUMBER() OVER (
+                ORDER BY ts DESC, ts_nanos DESC, id DESC
+            ) AS row_number
+        FROM logs
+    )
+    WHERE cumulative_bytes > ? OR row_number > ?
+)
+"#,
+    )
+    .bind(size_limit_bytes)
+    .bind(row_limit)
+    .execute(&mut *tx)
+    .await?;
+    Ok(())
+}
+
 #[derive(sqlx::FromRow)]
 struct FeedbackLogRow {
     ts: i64,
@@ -540,8 +643,13 @@ fn push_like_filters(builder: &mut QueryBuilder<Sqlite>, column: &str, filters: 
 
 #[cfg(test)]
 mod tests {
+    use super::LOG_GLOBAL_PRUNE_BATCH_SIZE_LIMIT_BYTES;
+    use super::LOG_GLOBAL_PRUNE_INTERVAL_ROWS;
+    use super::LOGS_DB_JOURNAL_SIZE_LIMIT_BYTES;
+    use super::LOGS_DB_WAL_AUTOCHECKPOINT_PAGES;
     use super::StateRuntime;
     use super::format_feedback_log_line;
+    use super::prune_global_logs;
     use super::test_support::unique_temp_dir;
     use crate::LogEntry;
     use crate::LogQuery;
@@ -708,7 +816,7 @@ mod tests {
     #[tokio::test]
     async fn init_configures_logs_db_with_incremental_auto_vacuum() {
         let codex_home = unique_temp_dir();
-        let _runtime = StateRuntime::init(codex_home.clone(), "test-provider".to_string())
+        let runtime = StateRuntime::init(codex_home.clone(), "test-provider".to_string())
             .await
             .expect("initialize runtime");
 
@@ -719,6 +827,155 @@ mod tests {
             .expect("read auto_vacuum pragma");
         assert_eq!(auto_vacuum, 2);
         pool.close().await;
+
+        let journal_size_limit = sqlx::query_scalar::<_, i64>("PRAGMA journal_size_limit")
+            .fetch_one(runtime.logs_pool.as_ref())
+            .await
+            .expect("read journal_size_limit pragma");
+        let wal_autocheckpoint = sqlx::query_scalar::<_, i64>("PRAGMA wal_autocheckpoint")
+            .fetch_one(runtime.logs_pool.as_ref())
+            .await
+            .expect("read wal_autocheckpoint pragma");
+        assert_eq!(journal_size_limit, LOGS_DB_JOURNAL_SIZE_LIMIT_BYTES);
+        assert_eq!(wal_autocheckpoint, LOGS_DB_WAL_AUTOCHECKPOINT_PAGES);
+
+        let _ = tokio::fs::remove_dir_all(codex_home).await;
+    }
+
+    #[tokio::test]
+    async fn global_log_prune_cadence_uses_rowid_watermark() {
+        let codex_home = unique_temp_dir();
+        let runtime = StateRuntime::init(codex_home.clone(), "test-provider".to_string())
+            .await
+            .expect("initialize runtime");
+
+        assert!(!runtime.should_run_global_log_prune(
+            LOG_GLOBAL_PRUNE_INTERVAL_ROWS - 1,
+            0
+        ));
+        assert!(runtime.should_run_global_log_prune(LOG_GLOBAL_PRUNE_INTERVAL_ROWS, 0));
+        assert!(!runtime.should_run_global_log_prune(
+            (LOG_GLOBAL_PRUNE_INTERVAL_ROWS * 2) - 1,
+            0
+        ));
+        assert!(runtime.should_run_global_log_prune(LOG_GLOBAL_PRUNE_INTERVAL_ROWS * 2, 0));
+
+        let _ = tokio::fs::remove_dir_all(codex_home).await;
+    }
+
+    #[tokio::test]
+    async fn global_log_prune_cadence_runs_for_large_batches() {
+        let codex_home = unique_temp_dir();
+        let runtime = StateRuntime::init(codex_home.clone(), "test-provider".to_string())
+            .await
+            .expect("initialize runtime");
+
+        assert!(runtime.should_run_global_log_prune(
+            1,
+            LOG_GLOBAL_PRUNE_BATCH_SIZE_LIMIT_BYTES
+        ));
+        assert!(!runtime.should_run_global_log_prune(LOG_GLOBAL_PRUNE_INTERVAL_ROWS, 0));
+
+        let _ = tokio::fs::remove_dir_all(codex_home).await;
+    }
+
+    #[tokio::test]
+    async fn prune_global_logs_removes_oldest_rows_across_partitions() {
+        let codex_home = unique_temp_dir();
+        let runtime = StateRuntime::init(codex_home.clone(), "test-provider".to_string())
+            .await
+            .expect("initialize runtime");
+
+        let entries: Vec<LogEntry> = (1..=5)
+            .map(|ts| LogEntry {
+                ts,
+                ts_nanos: 0,
+                level: "INFO".to_string(),
+                target: "cli".to_string(),
+                message: Some(format!("global-row-{ts}")),
+                feedback_log_body: Some(format!("global-row-{ts}")),
+                thread_id: Some(format!("thread-{ts}")),
+                process_uuid: Some("proc-1".to_string()),
+                file: Some("main.rs".to_string()),
+                line: Some(ts),
+                module_path: Some("mod".to_string()),
+            })
+            .collect();
+        runtime
+            .insert_logs(&entries)
+            .await
+            .expect("insert test logs");
+
+        let mut tx = runtime.logs_pool.begin().await.expect("begin pruning tx");
+        prune_global_logs(
+            &mut tx,
+            /*size_limit_bytes*/ i64::MAX,
+            /*row_limit*/ 3,
+        )
+        .await
+        .expect("prune global logs");
+        tx.commit().await.expect("commit pruning tx");
+
+        let rows = runtime
+            .query_logs(&LogQuery::default())
+            .await
+            .expect("query pruned logs");
+        let timestamps: Vec<i64> = rows.into_iter().map(|row| row.ts).collect();
+        assert_eq!(timestamps, vec![3, 4, 5]);
+
+        let _ = tokio::fs::remove_dir_all(codex_home).await;
+    }
+
+    #[tokio::test]
+    async fn prune_global_logs_removes_oldest_rows_over_global_byte_limit() {
+        let codex_home = unique_temp_dir();
+        let runtime = StateRuntime::init(codex_home.clone(), "test-provider".to_string())
+            .await
+            .expect("initialize runtime");
+
+        let entries: Vec<LogEntry> = (1..=4)
+            .map(|ts| LogEntry {
+                ts,
+                ts_nanos: 0,
+                level: "INFO".to_string(),
+                target: "cli".to_string(),
+                message: Some(format!("byte-row-{ts}")),
+                feedback_log_body: Some(format!("byte-row-{ts}")),
+                thread_id: Some(format!("thread-{ts}")),
+                process_uuid: Some("proc-1".to_string()),
+                file: Some("main.rs".to_string()),
+                line: Some(ts),
+                module_path: Some("mod".to_string()),
+            })
+            .collect();
+        runtime
+            .insert_logs(&entries)
+            .await
+            .expect("insert test logs");
+
+        let newest_two_estimated_bytes: i64 =
+            sqlx::query_scalar(
+                "SELECT COALESCE(SUM(estimated_bytes), 0) FROM logs WHERE ts IN (3, 4)",
+            )
+                .fetch_one(runtime.logs_pool.as_ref())
+                .await
+                .expect("sum newest test log bytes");
+        let mut tx = runtime.logs_pool.begin().await.expect("begin pruning tx");
+        prune_global_logs(
+            &mut tx,
+            newest_two_estimated_bytes,
+            /*row_limit*/ i64::MAX,
+        )
+        .await
+        .expect("prune global logs");
+        tx.commit().await.expect("commit pruning tx");
+
+        let rows = runtime
+            .query_logs(&LogQuery::default())
+            .await
+            .expect("query pruned logs");
+        let timestamps: Vec<i64> = rows.into_iter().map(|row| row.ts).collect();
+        assert_eq!(timestamps, vec![3, 4]);
 
         let _ = tokio::fs::remove_dir_all(codex_home).await;
     }

@@ -96,6 +96,14 @@ pub use threads::ThreadFilterOptions;
 // metadata, rather than the exact sum of all persisted SQLite column bytes.
 const LOG_PARTITION_SIZE_LIMIT_BYTES: i64 = 10 * 1024 * 1024;
 const LOG_PARTITION_ROW_LIMIT: i64 = 1_000;
+// Fallback aggregate caps prevent many individually bounded partitions from
+// retaining an unbounded amount of log data overall.
+const LOG_GLOBAL_SIZE_LIMIT_BYTES: i64 = 128 * 1024 * 1024;
+const LOG_GLOBAL_ROW_LIMIT: i64 = 100_000;
+const LOG_GLOBAL_PRUNE_INTERVAL_ROWS: i64 = 1_000;
+const LOG_GLOBAL_PRUNE_BATCH_SIZE_LIMIT_BYTES: i64 = 1 * 1024 * 1024;
+const LOGS_DB_JOURNAL_SIZE_LIMIT_BYTES: i64 = 16 * 1024 * 1024;
+const LOGS_DB_WAL_AUTOCHECKPOINT_PAGES: i64 = 256;
 
 #[derive(Clone, Copy)]
 struct RuntimeDbSpec {
@@ -162,6 +170,7 @@ pub struct StateRuntime {
     memories: MemoryStore,
     thread_updated_at_millis: Arc<AtomicI64>,
     thread_recency_at_millis: Arc<AtomicI64>,
+    logs_next_global_prune_after_id: Arc<AtomicI64>,
 }
 
 impl StateRuntime {
@@ -303,6 +312,7 @@ impl StateRuntime {
             default_provider,
             thread_updated_at_millis: Arc::new(AtomicI64::new(thread_updated_at_millis)),
             thread_recency_at_millis: Arc::new(AtomicI64::new(thread_recency_at_millis)),
+            logs_next_global_prune_after_id: Arc::new(AtomicI64::new(0)),
         });
         if let Err(err) = runtime.run_logs_startup_maintenance().await {
             warn!(
@@ -385,7 +395,17 @@ async fn open_logs_sqlite(
     migrator: &Migrator,
     telemetry_override: Option<&dyn DbTelemetry>,
 ) -> anyhow::Result<SqlitePool> {
-    open_sqlite(path, migrator, LOGS_DB, telemetry_override).await
+    let options = base_sqlite_options(path)
+        .auto_vacuum(SqliteAutoVacuum::Incremental)
+        .pragma(
+            "journal_size_limit",
+            LOGS_DB_JOURNAL_SIZE_LIMIT_BYTES.to_string(),
+        )
+        .pragma(
+            "wal_autocheckpoint",
+            LOGS_DB_WAL_AUTOCHECKPOINT_PAGES.to_string(),
+        );
+    open_sqlite_with_options(path, migrator, LOGS_DB, telemetry_override, options).await
 }
 
 async fn open_goals_sqlite(
@@ -411,6 +431,16 @@ async fn open_sqlite(
     telemetry_override: Option<&dyn DbTelemetry>,
 ) -> anyhow::Result<SqlitePool> {
     let options = base_sqlite_options(path).auto_vacuum(SqliteAutoVacuum::Incremental);
+    open_sqlite_with_options(path, migrator, spec, telemetry_override, options).await
+}
+
+async fn open_sqlite_with_options(
+    path: &Path,
+    migrator: &Migrator,
+    spec: RuntimeDbSpec,
+    telemetry_override: Option<&dyn DbTelemetry>,
+    options: SqliteConnectOptions,
+) -> anyhow::Result<SqlitePool> {
     let started = Instant::now();
     let pool_result = SqlitePoolOptions::new()
         .max_connections(5)
